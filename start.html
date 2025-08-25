@@ -1,0 +1,468 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Battle 4 Influence</title>
+  <style>
+    html, body { height: 100%; margin: 0; background:#0a0f14; color:#e6edf3; font-family: system-ui, sans-serif; }
+    #ui { position: fixed; top: 10px; left: 10px; display:flex; gap:10px; align-items:center; z-index:10; }
+    button, label { background:#1f2937; color:#e6edf3; border:1px solid #334155; border-radius:8px; padding:8px 12px; cursor:pointer; }
+    button:hover{ background:#273548; }
+    #stats { position: fixed; top: 10px; right: 10px; text-align:right; font: 12px/1.2 monospace; }
+    #msg { position: fixed; bottom: 12px; left: 50%; transform: translateX(-50%); background: rgba(0,0,0,.6); padding: 10px 14px; border-radius: 8px; font: 13px/1.3 monospace; max-width: 80%; text-align: center; }
+    canvas { display:block; width: 100vw; height: 100vh; }
+
+    /* Help overlay */
+    #helpOverlay { position: fixed; inset: 0; background: rgba(0,0,0,0.6); display: none; align-items: center; justify-content: center; z-index: 20; }
+    #helpBox { background:#0f172a; border:1px solid #334155; border-radius:12px; max-width: 720px; width: calc(100% - 40px); padding: 18px 20px; box-shadow: 0 10px 30px rgba(0,0,0,.5); }
+    #helpBox h2 { margin: 0 0 8px; font-size: 20px; }
+    #helpBox p, #helpBox li { font-size: 14px; line-height: 1.5; color:#dbeafe; }
+    #helpBox .grid { display:grid; grid-template-columns: 1fr 1fr; gap: 10px 20px; }
+    #helpClose { float:right; background:#334155; border:1px solid #475569; border-radius: 6px; padding: 4px 8px; cursor:pointer; }
+    #helpClose:hover { background:#475569; }
+    .kbd { display:inline-block; padding:2px 6px; border:1px solid #64748b; border-radius:4px; font:12px/1 monospace; background:#111827; color:#e5e7eb; }
+  </style>
+</head>
+<body>
+  <div id="ui">
+    <button id="restartBtn">Restart</button>
+    <label><input type="checkbox" id="mute" /> Mute</label>
+    <label><input type="checkbox" id="hard" /> Hard AI</label>
+    <button id="helpBtn">Help</button>
+  </div>
+  <div id="stats"></div>
+  <div id="msg"></div>
+  <canvas id="c"></canvas>
+
+  <!-- Help overlay -->
+  <div id="helpOverlay" aria-hidden="true">
+    <div id="helpBox" role="dialog" aria-modal="true" aria-labelledby="helpTitle">
+      <button id="helpClose" aria-label="Close help">×</button>
+      <h2 id="helpTitle">How to Play — Battle 4 Influence</h2>
+      <p>
+        Settle asteroids, produce ships, and block the enemy. Production happens on your asteroids that are
+        <b>seeded</b> (you've stationed at least one ship there before) and <b>unblocked</b> (no enemy ships parked).
+      </p>
+      <div class="grid">
+        <div>
+          <h3>Basics</h3>
+          <ul>
+            <li><b>Select:</b> Click your asteroid to select <i>1 ship</i>.</li>
+            <li><b>Hold to add:</b> Hold the mouse to add more ships (accelerates over time).</li>
+            <li><b>Send:</b> Click a destination asteroid to launch those ships.</li>
+            <li><b>Send last ship:</b> Allowed — early expansion matters.</li>
+            <li><b>Blocking:</b> Ships parked on an enemy asteroid halt its production.</li>
+          </ul>
+        </div>
+        <div>
+          <h3>Reading the Map</h3>
+          <ul>
+            <li>Ring progress = next ship completion (fills until a new ship “blips”).</li>
+            <li>Center number = whole ships stationed on that asteroid.</li>
+            <li>⛔ + number = enemy blockers stationed there.</li>
+            <li>Hard AI prioritizes the biggest valuable targets and avoids duplicate targeting.</li>
+          </ul>
+        </div>
+      </div>
+      <p><b>Win:</b> The enemy has no accessible ships (none stationed and none in flight) and cannot produce anywhere.</p>
+      <p><b>Shortcuts:</b> <span class="kbd">H</span> toggle help • <span class="kbd">Esc</span> close</p>
+    </div>
+  </div>
+
+<script>
+(() => {
+  'use strict';
+
+  // ======= CONFIG =======
+  const CFG = {
+    ASTEROIDS_PER_PLAYER: 6,
+    SIZE_MIN: 0.3,
+    SIZE_MAX: 1.6,
+    PROD_K: 0.02,
+    SHIP_SPEED: 60,
+    ORBIT_A_MIN: 50,         // per your request
+    ORBIT_A_MAX: 400,
+    ORBIT_E_MAX: 0.5,
+    ORBIT_SPEED_COEFF: 80,
+    LOGIC_DT: 0.1,
+    RENDER_FPS: 10,
+    SEND_ACCEL: { startDelayMs: 200, rate1: 6, after1s: 20, cap: 120 },
+    MIN_PACKET: 1,
+    LEAVE_ONE: false,        // allow sending last ship
+    MAP_SCALE: 1.0
+  };
+
+  // ======= SOUND (hard-wired presets) =======
+  let audioEnabled = true;
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  let audioCtx = null;
+  function ensureAudio(){
+    if (!audioEnabled) return false;
+    if (!audioCtx) audioCtx = new AudioCtx();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    return true;
+  }
+  function tone({freq=440, dur=0.2, vol=0.2, type='sine', sweep=0}){
+    if (!ensureAudio()) return;
+    const now = audioCtx.currentTime;
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, now);
+    if (sweep !== 0) osc.frequency.linearRampToValueAtTime(freq + sweep, now + dur);
+    gain.gain.setValueAtTime(vol, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+    osc.connect(gain); gain.connect(audioCtx.destination);
+    osc.start(); osc.stop(now + dur);
+  }
+  function playBlip(short=false){
+    tone({ freq:500, dur: short?0.06:0.12, vol:0.125, type:'sine', sweep: short?60:150 });
+  }
+  function playArrival(){
+    tone({ freq:620, dur:0.18, vol:0.12, type:'triangle', sweep:120 });
+  }
+  function playBattle(){
+    tone({ freq:800, dur:0.14, vol:0.18, type:'sawtooth', sweep:-350 });
+  }
+
+  // ======= STATE =======
+  let canvas, ctx, W, H, time=0, paused=false;
+  const human = { id:'human', color:'#7dd3fc', totalShips:0 };
+  const ai    = { id:'ai',    color:'#fca5a5', totalShips:0 };
+  const players = [human, ai];
+  let asteroids = [];
+  let fleets = [];
+  let selection = { fromId:null, count:0, holding:false, holdStart:0 };
+  let seed = Math.floor(Math.random()*1e9);
+  let logicTimerId=null, renderTimerId=null, holdInt=null;
+  let lastMouse=null; let lastTickSoundAt=0; let hardMode=false;
+
+  // Help overlay state
+  const helpOverlay = () => document.getElementById('helpOverlay');
+  const helpBox = () => document.getElementById('helpBox');
+  const helpBtn = () => document.getElementById('helpBtn');
+  const helpClose = () => document.getElementById('helpClose');
+  function setHelpVisible(v){
+    const o = helpOverlay();
+    if(!o) return;
+    o.style.display = v ? 'flex' : 'none';
+    o.setAttribute('aria-hidden', v ? 'false' : 'true');
+  }
+  function toggleHelp(){
+    const o = helpOverlay();
+    const visible = o && o.style.display !== 'none';
+    setHelpVisible(!visible);
+  }
+
+  // ======= RNG / Utils =======
+  function mulberry32(a){return function(){var t=a+=0x6D2B79F5;t=Math.imul(t^t>>>15,t|1);t^=t+Math.imul(t^t>>>7,t|61);return((t^t>>>14)>>>0)/4294967296}};
+  let R = mulberry32(seed);
+  const rand = () => R();
+  const randRange = (a,b) => a + (b-a)*rand();
+  const clamp=(x,a,b)=>Math.max(a,Math.min(b,x));
+  const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+  const other=(id)=>id==='human'?'ai':'human';
+  function showMsg(txt, ms=2000){ const m=document.getElementById('msg'); m.textContent=txt; m.style.opacity=1; clearTimeout(showMsg._t); showMsg._t=setTimeout(()=>m.style.opacity=0, ms); }
+
+  // ======= ORBITS =======
+  function makeOrbit(){
+    const a=randRange(CFG.ORBIT_A_MIN, CFG.ORBIT_A_MAX);
+    const e=randRange(0, CFG.ORBIT_E_MAX);
+    const th0=randRange(0, Math.PI*2);
+    const omega=CFG.ORBIT_SPEED_COEFF / Math.pow(a,1.5);
+    return {a,e,theta0:th0,omega};
+  }
+  function orbitPos(orbit,t){
+    const th=orbit.theta0+orbit.omega*t;
+    return {x:orbit.a*Math.cos(th), y:orbit.a*Math.sqrt(1-orbit.e*orbit.e)*Math.sin(th)};
+  }
+
+  // ======= SETUP =======
+  function sampleSizes(n){ return Array.from({length:n}, ()=>randRange(CFG.SIZE_MIN, CFG.SIZE_MAX)); }
+  function balanceSizes(){
+    const N=CFG.ASTEROIDS_PER_PLAYER;
+    const s=sampleSizes(2*N);
+    for(let i=s.length-1;i>0;i--){ const j=Math.floor(rand()*(i+1)); [s[i],s[j]]=[s[j],s[i]]; }
+    const A=s.slice(0,N), B=s.slice(N);
+    const sumA=A.reduce((a,x)=>a+x,0), sumB=B.reduce((a,x)=>a+x,0);
+    const scaleB=sumA/sumB;
+    return {A, B:B.map(x=>x*scaleB)};
+  }
+  function newAsteroid(ownerId,size){
+    const orbit=makeOrbit();
+    const pos=orbitPos(orbit,0);
+    return { id:Math.random().toString(36).slice(2), ownerId, size,
+             productionRate:CFG.PROD_K*size, orbit, pos,
+             stationed:0, progress:0, seeded:false,
+             blockers:{human:0, ai:0} };
+  }
+
+  function resetGame(){
+    if(logicTimerId)clearInterval(logicTimerId);
+    if(renderTimerId)clearInterval(renderTimerId);
+    R=mulberry32(seed=Math.floor(Math.random()*1e9));
+    asteroids=[]; fleets=[]; time=0; paused=false;
+    selection={fromId:null,count:0,holding:false,holdStart:0};
+
+    const {A,B}=balanceSizes();
+    for(let s of A)asteroids.push(newAsteroid('human',s));
+    for(let s of B)asteroids.push(newAsteroid('ai',s));
+
+    const hHome=pick(asteroids.filter(a=>a.ownerId==='human')); hHome.stationed=1; hHome.seeded=true;
+    const aHome=pick(asteroids.filter(a=>a.ownerId==='ai')); aHome.stationed=1; aHome.seeded=true;
+
+    recalcTotals();
+
+    // Intro message
+    showMsg("Welcome to Battle 4 Influence!\n\nClick your asteroid to select ships. Hold to select more. Click a destination to send.\nSeeded + unblocked asteroids produce; enemy presence blocks. Win when the enemy has no ships and no production.", 10000);
+
+    logicTimerId=setInterval(()=>{ if(!paused) logicStep(); }, CFG.LOGIC_DT*1000);
+    renderTimerId=setInterval(()=>{ if(!paused) draw(); }, 1000/CFG.RENDER_FPS);
+  }
+  function pick(arr){ return arr[Math.floor(rand()*arr.length)] }
+
+  // ======= GAME LOGIC =======
+  function canProduce(A){ return A.seeded && (A.blockers[other(A.ownerId)]===0); }
+  function productionTick(A,dt){ if(!canProduce(A)) return; A.progress += A.productionRate*dt; while(A.progress>=1){ A.stationed++; A.progress-=1; playBlip(false); } }
+  function maxSelectable(A){ return A.stationed; }
+  function launchFleet(pid,from,to,n){
+    n=Math.floor(Math.min(n,maxSelectable(from)));
+    if(n<CFG.MIN_PACKET) return null;
+    from.stationed -= n;
+    const d0=dist(from.pos,to.pos);
+    const tof=d0/CFG.SHIP_SPEED;
+    const fl={ id:Math.random().toString(36).slice(2), ownerId:pid,
+               fromAsteroidId:from.id, toAsteroidId:to.id,
+               ships:n, launchTime:time, eta:time+tof };
+    fleets.push(fl); return fl;
+  }
+  function arrival(f){
+    const t=asteroids.find(a=>a.id===f.toAsteroidId); if(!t) return;
+    let att=f.ships; let fought=false;
+    if(t.ownerId===f.ownerId){
+      const enemyId=other(f.ownerId);
+      let blk=t.blockers[enemyId];
+      const k=Math.min(att,blk); if(k>0) fought=true;
+      att-=k; blk-=k; t.blockers[enemyId]=blk;
+      if(att>0){ t.stationed+=att; t.seeded=true; }
+    } else {
+      let def=t.stationed;
+      const k1=Math.min(att,def); if(k1>0) fought=true;
+      att-=k1; def-=k1; t.stationed=def;
+      if(att>0){ t.blockers[f.ownerId]+=att; }
+    }
+    if(fought) playBattle(); else playArrival();
+  }
+
+  function recalcTotals(){
+    for(const p of players) p.totalShips=0;
+    for(const A of asteroids){
+      const owner=players.find(p=>p.id===A.ownerId);
+      owner.totalShips += A.stationed;
+      if(A.ownerId==='ai') human.totalShips += (A.blockers.human||0);
+      if(A.ownerId==='human') ai.totalShips += (A.blockers.ai||0);
+    }
+    for(const F of fleets){ players.find(p=>p.id===F.ownerId).totalShips += F.ships; }
+  }
+
+  // Win/Loss: alive if stationed on own rocks OR fleets OR can still produce
+  function isAlive(pid){
+    if(asteroids.some(a=>a.ownerId===pid && a.stationed>0)) return true;
+    if(fleets.some(f=>f.ownerId===pid)) return true;
+    if(asteroids.some(a=>a.ownerId===pid && canProduce(a))) return true;
+    return false;
+  }
+  function victoryCheck(){
+    const h=isAlive('human'), a=isAlive('ai');
+    if(!h && a){ showMsg('AI wins!'); paused=true; }
+    else if(!a && h){ showMsg('You win!'); paused=true; }
+    else if(!h && !a){ showMsg('Draw!'); paused=true; }
+  }
+
+  // ======= AI =======
+  let aiTimer=0;
+  function aiTick(dt){
+    aiTimer+=dt; if(aiTimer<0.3) return; aiTimer=0;
+    const myRocks=asteroids.filter(a=>a.ownerId==='ai');
+    const sources=myRocks.filter(a=>maxSelectable(a)>=1).sort((a,b)=>b.stationed-a.stationed);
+    if(!sources.length) return;
+
+    // Seed unseeded first (largest first in hard mode)
+    const needSeed=myRocks.filter(a=>!a.seeded);
+    if(needSeed.length){
+      const dst = hardMode ? needSeed.sort((a,b)=>b.size-a.size)[0] : needSeed[Math.floor(rand()*needSeed.length)];
+      launchFleet('ai', sources[0], dst, 1);
+      return;
+    }
+
+    if(hardMode){
+      // Target list: (1) human unblocked, (2) ai blocked, sorted by size desc; avoid over-targeting
+      const humanRocks = asteroids.filter(a=>a.ownerId==='human' && a.blockers.ai===0);
+      const aiBlocked  = myRocks.filter(a=>a.blockers.human>0);
+      const targets = [...humanRocks, ...aiBlocked]
+        .filter(t => !fleets.some(f=>f.ownerId==='ai' && f.toAsteroidId===t.id))
+        .sort((a,b)=> b.size - a.size);
+      if(targets.length){ launchFleet('ai', sources[0], targets[0], 1); return; }
+    }
+
+    // Fallback: attack weakest human or keep pressure
+    const enemyRocks=asteroids.filter(a=>a.ownerId==='human');
+    const target=enemyRocks.sort((a,b)=>(a.blockers.ai?1:0)-(b.blockers.ai?1:0)||a.stationed-b.stationed)[0];
+    if(target){ launchFleet('ai', sources[0], target, 1); }
+  }
+
+  function logicStep(){
+    time+=CFG.LOGIC_DT;
+    for(const A of asteroids) A.pos=orbitPos(A.orbit,time);
+    for(const A of asteroids) productionTick(A,CFG.LOGIC_DT);
+    const arrived=fleets.filter(f=>f.eta<=time);
+    if(arrived.length){ for(const f of arrived) arrival(f); fleets=fleets.filter(f=>f.eta>time); }
+    aiTick(CFG.LOGIC_DT);
+    victoryCheck();
+  }
+
+  // ======= RENDER =======
+  function draw(){
+    ctx.setTransform(1,0,0,1,0,0);
+    ctx.clearRect(0,0,W,H);
+    ctx.translate(W/2,H/2);
+    ctx.scale(CFG.MAP_SCALE, CFG.MAP_SCALE);
+    ctx.scale(1,-1);
+
+    // star
+    ctx.save(); ctx.scale(1,-1); ctx.fillStyle='#f59e0b'; ctx.beginPath(); ctx.arc(0,0,10,0,2*Math.PI); ctx.fill(); ctx.restore();
+
+    // orbits (correct 7-arg ellipse)
+    ctx.save(); ctx.strokeStyle='rgba(255,255,255,0.05)';
+    for(const A of asteroids){ const {a,e}=A.orbit; ctx.beginPath(); ctx.ellipse(0,0,a,a*Math.sqrt(1-e*e),0,0,2*Math.PI); ctx.stroke(); }
+    ctx.restore();
+
+    // fleets
+    for(const f of fleets){
+      const from=asteroids.find(a=>a.id===f.fromAsteroidId);
+      const to=asteroids.find(a=>a.id===f.toAsteroidId);
+      if(!from||!to) continue;
+      const t=clamp((time-f.launchTime)/(f.eta-f.launchTime),0,1);
+      const pos={ x:from.pos.x+(to.pos.x-from.pos.x)*t, y:from.pos.y+(to.pos.y-from.pos.y)*t };
+      ctx.save(); ctx.fillStyle=players.find(p=>p.id===f.ownerId).color; ctx.beginPath(); ctx.arc(pos.x,pos.y,3,0,2*Math.PI); ctx.fill(); ctx.restore();
+    }
+
+    // asteroids
+    for(const A of asteroids){
+      const owner=players.find(p=>p.id===A.ownerId);
+      const producing=canProduce(A);
+      const blocked=(A.blockers[other(A.ownerId)]>0);
+      const r=12 + A.size*6;
+      ctx.save();
+      ctx.lineWidth=2;
+      ctx.strokeStyle=owner.color;
+      let fill='rgba(255,255,255,0.05)';
+      if(blocked) fill='rgba(255,0,0,0.15)';
+      else if(producing) fill='rgba(125,211,252,0.10)';
+      else if(!A.seeded) fill='rgba(255,255,255,0.03)';
+      ctx.beginPath(); ctx.arc(A.pos.x,A.pos.y,r,0,2*Math.PI); ctx.fillStyle=fill; ctx.fill(); ctx.stroke();
+
+      // progress ring
+      if (A.seeded){
+        const t=clamp(A.progress,0,1);
+        ctx.save(); ctx.lineWidth=3; ctx.strokeStyle = blocked ? '#ef4444' : '#22d3ee';
+        ctx.beginPath(); ctx.arc(A.pos.x,A.pos.y,r+4,1.5*Math.PI,1.5*Math.PI+t*2*Math.PI,false); ctx.stroke(); ctx.restore();
+      }
+
+      // center integer (outlined)
+      ctx.save(); ctx.scale(1,-1); ctx.fillStyle='#fff'; ctx.strokeStyle='#000'; ctx.lineWidth=3; ctx.font='bold 13px monospace';
+      const label=String(A.stationed|0); const tw=ctx.measureText(label).width;
+      ctx.strokeText(label, A.pos.x - tw/2, -(A.pos.y - 4));
+      ctx.fillText(label,  A.pos.x - tw/2, -(A.pos.y - 4));
+      ctx.restore();
+
+      // blocked icon
+      if (blocked){ ctx.save(); ctx.scale(1,-1); ctx.fillStyle='#f87171'; ctx.font='12px monospace'; ctx.fillText('⛔'+A.blockers[other(A.ownerId)], A.pos.x - 8, -(A.pos.y + r + 14)); ctx.restore(); }
+
+      // selection halo + label
+      if (selection.fromId === A.id && selection.count>0){
+        ctx.save(); ctx.strokeStyle='#facc15'; ctx.lineWidth=2.5; ctx.beginPath(); ctx.arc(A.pos.x, A.pos.y, r+8, 0, 2*Math.PI); ctx.stroke(); ctx.restore();
+        ctx.save(); ctx.scale(1,-1); ctx.fillStyle='#facc15'; ctx.strokeStyle='#000'; ctx.lineWidth=3; ctx.font='bold 14px monospace';
+        const txt='→ '+selection.count; const tw2=ctx.measureText(txt).width;
+        ctx.strokeText(txt, A.pos.x - tw2/2, -(A.pos.y + r + 20));
+        ctx.fillText(txt,  A.pos.x - tw2/2, -(A.pos.y + r + 20));
+        ctx.restore();
+      }
+      ctx.restore();
+    }
+
+    // guideline while dragging
+    if(selection.fromId && selection.count>0 && lastMouse){
+      const src=asteroids.find(a=>a.id===selection.fromId);
+      if(src){ ctx.save(); ctx.strokeStyle='#facc15'; ctx.setLineDash([6,6]); ctx.beginPath(); ctx.moveTo(src.pos.x, src.pos.y); ctx.lineTo(lastMouse.x, lastMouse.y); ctx.stroke(); ctx.restore(); }
+    }
+
+    // HUD
+    ctx.setTransform(1,0,0,1,0,0);
+    const stats=document.getElementById('stats');
+    stats.innerHTML=`<div>Time: ${time.toFixed(1)}s</div><div>You: ${human.totalShips} | AI: ${ai.totalShips}</div><div>${hardMode?'Hard AI':'Normal AI'}</div>`;
+  }
+
+  // ======= INPUT =======
+  function screenToWorld(mx,my){ const x=(mx - W/2)/CFG.MAP_SCALE; const y=-(my - H/2)/CFG.MAP_SCALE; return {x,y}; }
+  function asteroidAt(mx,my){ const p=screenToWorld(mx,my); for(const A of asteroids){ const r=12 + A.size*6 + 10; if(Math.hypot(p.x-A.pos.x, p.y-A.pos.y) <= r) return A; } return null; }
+  function onMouseMove(e){ lastMouse = screenToWorld(e.clientX, e.clientY); }
+  function onMouseDown(e){
+    ensureAudio();
+    const A = asteroidAt(e.clientX, e.clientY);
+    const myId='human';
+    if (A){
+      // If we have a selection and clicked a different rock, try to send
+      if (selection.fromId && A.id !== selection.fromId && selection.count >= CFG.MIN_PACKET){ trySendTo(A); return; }
+      if (A.ownerId === myId){
+        if (selection.fromId !== A.id){ selection = { fromId:A.id, count:0, holding:false, holdStart:performance.now() }; }
+        const src=A; incSelection(src, 1); selection.holding=true; selection.holdStart=performance.now();
+        clearInterval(holdInt);
+        holdInt=setInterval(()=>{
+          const ms=performance.now()-selection.holdStart;
+          let rate=CFG.SEND_ACCEL.rate1; if(ms>1000) rate=CFG.SEND_ACCEL.after1s; if(ms<CFG.SEND_ACCEL.startDelayMs) return;
+          const before=selection.count; incSelection(src, rate*0.05);
+          if (selection.count>before){ const now=performance.now(); if (now - lastTickSoundAt > 160){ playBlip(true); lastTickSoundAt = now; } }
+        }, 50);
+      } else {
+        trySendTo(A);
+      }
+    } else {
+      selection = { fromId:null, count:0, holding:false, holdStart:0 };
+    }
+  }
+  function incSelection(src, delta){ const cap=maxSelectable(src); selection.count = clamp(Math.floor(selection.count + delta), 0, cap); }
+  function onMouseUp(e){ clearInterval(holdInt); selection.holding=false; const A=asteroidAt(e.clientX, e.clientY); trySendTo(A); }
+  function trySendTo(target){ if(!selection.fromId || selection.count<CFG.MIN_PACKET) return; const src=asteroids.find(a=>a.id===selection.fromId); if(!src){ selection={fromId:null,count:0,holding:false,holdStart:0}; return; } if(target){ launchFleet('human', src, target, selection.count); selection.count=0; } else { selection={fromId:null, count:0, holding:false, holdStart:0}; } }
+
+  // ======= BOOT =======
+  function resize(){ W = canvas.width = innerWidth; H = canvas.height = innerHeight; }
+  function boot(){
+    canvas=document.getElementById('c'); ctx=canvas.getContext('2d');
+    resize(); window.addEventListener('resize', resize);
+    canvas.addEventListener('mousemove', onMouseMove);
+    canvas.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('mouseup', onMouseUp);
+    window.addEventListener('pointerdown', ensureAudio);
+
+    document.getElementById('restartBtn').onclick = ()=>{ resetGame(); };
+    document.getElementById('mute').onchange = (e)=>{ audioEnabled = !e.target.checked; if (!audioEnabled && audioCtx) { try { audioCtx.suspend(); } catch{} } };
+    document.getElementById('hard').onchange = (e)=>{ hardMode = e.target.checked; };
+
+    // Help button
+    helpBtn().addEventListener('click', () => setHelpVisible(true));
+    helpClose().addEventListener('click', () => setHelpVisible(false));
+    helpOverlay().addEventListener('click', (e) => { if (e.target === helpOverlay()) setHelpVisible(false); });
+    document.addEventListener('keydown', (e)=>{
+      if (e.key === 'Escape') setHelpVisible(false);
+      if (e.key.toLowerCase && e.key.toLowerCase() === 'h') { e.preventDefault(); toggleHelp(); }
+    });
+
+    resetGame();
+  }
+  boot();
+})();
+</script>
+</body>
+</html>
